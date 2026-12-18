@@ -1,5 +1,7 @@
 # Suyori WebDAV Compatibility Bridge
 
+> **Status:** Pre-alpha compatibility shim — paused pending Milestone 1. Tested only against mocked backends; missing HTTP Basic Auth, `getcontentlength`/`getlastmodified`, real container extensions, UUID profile defaults, upstream header handling on 307 redirects, and TLS to `core`. See [issue #1](https://github.com/suyori-project/bridge-webdav/issues/1) and the [Suyori Roadmap](https://github.com/orgs/suyori-project/projects/1).
+
 Optional stateless read-only RFC 4918 WebDAV bridge for [Suyori](https://github.com/suyori-project), licensed under `AGPL-3.0-or-later`.
 
 `suyori-bridge-webdav` exposes Suyori's `Anime`, `Shows`, and `Movies` libraries as a virtual read-only WebDAV hierarchy for external players (such as Infuse, Kodi, or VLC) without adding legacy protocol support to `suyori-core`.
