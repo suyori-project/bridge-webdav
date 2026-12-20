@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use suyori_bridge_webdav::{WebdavBridgeConfig, build_router};
 use tokio::net::TcpListener;
 
-const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8081";
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8081";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -34,21 +34,16 @@ async fn run() -> Result<(), String> {
         std::env::var("SUYORI_LISTEN_ADDR").unwrap_or_else(|_| DEFAULT_LISTEN_ADDR.to_owned());
     let addr: SocketAddr = raw_addr
         .parse()
-        .map_err(|err| format!("invalid SUYORI_LISTEN_ADDR `{raw_addr}`: {err}"))?;
+        .map_err(|_| "invalid SUYORI_LISTEN_ADDR".to_owned())?;
 
     let config = WebdavBridgeConfig::from_env().map_err(|err| err.to_string())?;
-    tracing::info!(
-        listen_addr = %addr,
-        core_api_url = %config.core_api_url,
-        profile_id = %config.profile_id,
-        "suyori-bridge-webdav listening"
-    );
 
     let router = build_router(config).map_err(|err| err.to_string())?;
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| format!("failed to bind {addr}: {err}"))?;
 
+    tracing::info!(listen_addr = %addr, "suyori-bridge-webdav listening");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await

@@ -1,5 +1,8 @@
-//! RFC 4918 `DAV:` XML `<multistatus>` serialization and path escaping helpers.
+//! Serialize DAV multistatus bodies without including storage paths or secrets.
 
+use crate::files::File;
+use crate::handlers::DavError;
+use crate::properties::Properties;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 /// RFC 3986 path-segment percent-encoding set preserving safe unreserved filename characters.
@@ -9,25 +12,103 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// Resource entry rendered as a `<D:response>` inside a WebDAV `<D:multistatus>` body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DavResource {
-    /// Percent-encoded absolute URI path (`<D:href>`), ending with `/` for collections.
-    pub href: String,
-    /// Human-readable display name (`<D:displayname>`).
-    pub display_name: String,
-    /// True for WebDAV collection directories, false for virtual media files.
-    pub is_collection: bool,
-    /// Optional MIME content type (`<D:getcontenttype>`) for files.
-    pub content_type: Option<String>,
-    /// Optional content length in bytes (`<D:getcontentlength>`) for files.
-    pub content_length: Option<u64>,
-    /// Optional entity tag (`<D:getetag>`).
-    pub etag: Option<String>,
+pub(crate) struct Resource {
+    href: String,
+    name: String,
+    file: Option<(&'static str, u64)>,
+    modified: Option<String>,
+}
+
+impl Resource {
+    pub(crate) fn directory(segments: &[&str]) -> Self {
+        Self {
+            href: encode_href(segments, true),
+            name: segments.last().copied().unwrap_or("Suyori").into(),
+            file: None,
+            modified: None,
+        }
+    }
+    pub(crate) fn file(root: &str, dir: &str, f: &File<'_>) -> Self {
+        Self {
+            href: encode_href(&[root, dir, &f.title], false),
+            name: f.title.clone(),
+            file: Some((f.mime, f.info.size_bytes)),
+            modified: f.modified(),
+        }
+    }
+
+    fn response(&self, props: &Properties) -> String {
+        let mut values = vec![
+            ("displayname", escape(&self.name)),
+            (
+                "resourcetype",
+                if self.file.is_none() {
+                    "<D:collection/>".to_owned()
+                } else {
+                    String::new()
+                },
+            ),
+        ];
+        if let Some((mime, len)) = self.file {
+            values.push(("getcontenttype", mime.to_owned()));
+            values.push(("getcontentlength", len.to_string()));
+        }
+        if let Some(date) = &self.modified {
+            values.push(("getlastmodified", date.clone()));
+        }
+        let mut found = String::new();
+        let mut missing = String::new();
+        for (name, content) in &values {
+            if matches!(props,Properties::Selected(names) if !names.iter().any(|key|key.dav()==Some(*name)))
+            {
+                continue;
+            }
+            if matches!(props, Properties::Names) || content.is_empty() {
+                found.push_str(&format!("<D:{name}/>"));
+            } else {
+                found.push_str(&format!("<D:{name}>{content}</D:{name}>"));
+            }
+        }
+        if let Properties::Selected(names) | Properties::All(names) = props {
+            for key in names {
+                if !values.iter().any(|(name, _)| key.dav() == Some(*name)) {
+                    missing.push_str(&key.empty_xml());
+                }
+            }
+        }
+        let mut out = format!("<D:response><D:href>{}</D:href>", escape(&self.href));
+        if !found.is_empty() || missing.is_empty() {
+            append(&mut out, "200 OK", &found);
+        }
+        if !missing.is_empty() {
+            append(&mut out, "404 Not Found", &missing);
+        }
+        out.push_str("</D:response>");
+        out
+    }
+}
+
+fn append(out: &mut String, status: &str, body: &str) {
+    out.push_str(&format!(
+        "<D:propstat><D:prop>{body}</D:prop><D:status>HTTP/1.1 {status}</D:status></D:propstat>"
+    ));
+}
+
+pub(crate) fn render(resources: &[Resource], props: &Properties) -> Result<String, DavError> {
+    let mut out =
+        String::from(r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">"#);
+    for resource in resources {
+        out.push_str(&resource.response(props));
+        if out.len() > 32 * 1024 * 1024 {
+            return Err(DavError::TooLarge);
+        }
+    }
+    out.push_str("</D:multistatus>");
+    Ok(out)
 }
 
 /// Percent-encode each segment of a virtual path into an RFC 3986 `<D:href>` value.
-pub fn encode_href(segments: &[&str], is_collection: bool) -> String {
+fn encode_href(segments: &[&str], is_collection: bool) -> String {
     if segments.is_empty() {
         return "/".to_owned();
     }
@@ -43,7 +124,7 @@ pub fn encode_href(segments: &[&str], is_collection: bool) -> String {
 }
 
 /// Escape text content for safe embedding inside XML elements.
-pub fn xml_escape(raw: &str) -> String {
+pub(crate) fn escape(raw: &str) -> String {
     let mut escaped = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -56,57 +137,4 @@ pub fn xml_escape(raw: &str) -> String {
         }
     }
     escaped
-}
-
-/// Render a list of [`DavResource`] entries as a valid RFC 4918 `DAV:` XML `<D:multistatus>` document.
-pub fn render_multistatus(resources: &[DavResource]) -> String {
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n",
-    );
-
-    for res in resources {
-        out.push_str("  <D:response>\n");
-        out.push_str("    <D:href>");
-        out.push_str(&xml_escape(&res.href));
-        out.push_str("</D:href>\n");
-        out.push_str("    <D:propstat>\n");
-        out.push_str("      <D:prop>\n");
-        out.push_str("        <D:displayname>");
-        out.push_str(&xml_escape(&res.display_name));
-        out.push_str("</D:displayname>\n");
-        if res.is_collection {
-            out.push_str("        <D:resourcetype><D:collection/></D:resourcetype>\n");
-        } else {
-            out.push_str("        <D:resourcetype/>\n");
-        }
-        if let Some(ct) = &res.content_type {
-            out.push_str("        <D:getcontenttype>");
-            out.push_str(&xml_escape(ct));
-            out.push_str("</D:getcontenttype>\n");
-        }
-        if let Some(len) = res.content_length {
-            out.push_str("        <D:getcontentlength>");
-            out.push_str(&len.to_string());
-            out.push_str("</D:getcontentlength>\n");
-        }
-        if let Some(etag) = &res.etag {
-            out.push_str("        <D:getetag>");
-            out.push_str(&xml_escape(etag));
-            out.push_str("</D:getetag>\n");
-        }
-        out.push_str("      </D:prop>\n");
-        out.push_str("      <D:status>HTTP/1.1 200 OK</D:status>\n");
-        out.push_str("    </D:propstat>\n");
-        out.push_str("  </D:response>\n");
-    }
-
-    out.push_str("</D:multistatus>\n");
-    out
-}
-
-/// Render an RFC 4918 `403 Forbidden` XML body for rejected `Depth: infinity` requests.
-pub fn render_finite_depth_error() -> String {
-    String::from(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>\n",
-    )
 }
