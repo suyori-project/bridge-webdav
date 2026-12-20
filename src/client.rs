@@ -1,137 +1,233 @@
-//! Typed ConnectRPC Public API client wrapper (`suyori.api.v1.*`).
-//!
-//! Enforces ADR-0009: this WebDAV bridge communicates exclusively with `suyori-core`
-//! over its Public ConnectRPC API and never accesses PostgreSQL directly.
+//! Core transport and per-request authentication. Never share bearer headers
+//! between requests, including on a reused HTTP connection.
 
-use std::time::Duration;
-
-use http::header::{AUTHORIZATION, HeaderValue};
-use http::{HeaderMap, Uri};
-use suyori_contracts::connectrpc::client::{
-    ClientConfig, ClientTransport, HttpClient, ServiceTransport,
-};
-use suyori_contracts::connectrpc::{ConnectError, ConnectRpcService, Protocol, Router};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::{HeaderMap, HeaderValue, Uri, header::AUTHORIZATION};
+use std::sync::Arc;
+use suyori_contracts::buffa::MessageField;
+use suyori_contracts::connectrpc::Protocol;
+use suyori_contracts::connectrpc::client::{ClientConfig, HttpClient};
 use suyori_contracts::suyori::api::v1::{
-    GetMediaRequest, GetMediaResponse, MediaServiceClient, PlaybackServiceClient,
-    ResolvePlaybackRequest, ResolvePlaybackResponse, SearchMediaRequest, SearchMediaResponse,
+    AuthServiceClient, GetMediaRequest, GetMediaResponse, LibraryServiceClient,
+    ListAuthProvidersRequest, ListLibraryEntriesRequest, ListLibraryEntriesResponse,
+    ListProfilesRequest, MediaServiceClient, PlaybackServiceClient, ProfileServiceClient,
+    ResolvePlaybackRequest, ResolvePlaybackResponse, StopPlaybackSessionRequest,
 };
-use suyori_plugin_sdk::SecretString;
+use suyori_contracts::suyori::common::v1::{MediaDomain, PageRequest};
+use suyori_plugin_sdk::{SecretString, build_http_client, build_http_client_with_tls, rustls};
+use url::{Host, Url};
+use uuid::Uuid;
 
-use crate::BridgeError;
+use crate::{BridgeError, WebdavBridgeConfig, files::capabilities, handlers::DavError};
 
-/// Typed ConnectRPC client for the Suyori Public API (`MediaService` and `PlaybackService`).
 #[derive(Clone)]
-pub struct SuyoriPublicClient<T> {
-    transport: T,
+pub(crate) struct Api {
+    transport: HttpClient,
     config: ClientConfig,
-    media: MediaServiceClient<T>,
-    playback: PlaybackServiceClient<T>,
 }
 
-impl SuyoriPublicClient<HttpClient> {
-    /// Construct a plaintext HTTP ConnectRPC client targeting `core_api_url`.
-    pub fn connect_plaintext(
-        core_api_url: &str,
-        bearer_token: Option<&SecretString>,
-        timeout: Duration,
-    ) -> Result<Self, BridgeError> {
-        let base_uri = parse_base_uri(core_api_url)?;
-        let config = ClientConfig::new(base_uri)
-            .with_protocol(Protocol::Connect)
-            .with_default_timeout(timeout);
-        let client = Self::new(HttpClient::plaintext(), config);
-        match bearer_token {
-            Some(secret) => client.with_bearer_token(secret.expose()),
-            None => Ok(client),
-        }
+fn origin(raw: &str) -> Result<Uri, BridgeError> {
+    let url = Url::parse(raw).map_err(|_| BridgeError::Endpoint)?;
+    let local = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && local))
+    {
+        return Err(BridgeError::Endpoint);
     }
-}
-
-impl SuyoriPublicClient<ServiceTransport<ConnectRpcService<Router>>> {
-    /// Construct an in-memory ConnectRPC client backed directly by a [`Router`].
-    pub fn in_memory(router: Router) -> Result<Self, BridgeError> {
-        let base_uri = parse_base_uri("http://localhost")?;
-        let config = ClientConfig::new(base_uri).with_protocol(Protocol::Connect);
-        let transport = ServiceTransport::new(ConnectRpcService::new(router));
-        Ok(Self::new(transport, config))
-    }
-}
-
-impl<T> SuyoriPublicClient<T>
-where
-    T: ClientTransport + Clone,
-    <T::ResponseBody as suyori_contracts::connectrpc::http_body::Body>::Error:
-        Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    /// Create a [`SuyoriPublicClient`] from an arbitrary ConnectRPC transport and config.
-    pub fn new(transport: T, config: ClientConfig) -> Self {
-        Self {
-            media: MediaServiceClient::new(transport.clone(), config.clone()),
-            playback: PlaybackServiceClient::new(transport.clone(), config.clone()),
-            transport,
-            config,
-        }
-    }
-
-    /// Return a cloned client configured with an `Authorization: Bearer <token>` header.
-    ///
-    /// The header value is marked sensitive and is never echoed in logs or errors.
-    pub fn with_bearer_token(&self, token: &str) -> Result<Self, BridgeError> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            return Err(BridgeError::Config(
-                "bearer token must not be empty".to_owned(),
-            ));
-        }
-        let mut header_value =
-            HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
-                BridgeError::Config("authorization header contains invalid bytes".into())
-            })?;
-        header_value.set_sensitive(true);
-
-        let mut headers: HeaderMap = self.config.default_headers().clone();
-        headers.insert(AUTHORIZATION, header_value);
-        let next_config = self.config.clone().with_default_headers(headers);
-        Ok(Self::new(self.transport.clone(), next_config))
-    }
-
-    /// Call `suyori.api.v1.MediaService/SearchMedia`.
-    pub async fn search_media(
-        &self,
-        request: SearchMediaRequest,
-    ) -> Result<SearchMediaResponse, ConnectError> {
-        let resp = self.media.search_media(request).await?;
-        Ok(resp.into_view().to_owned_message())
-    }
-
-    /// Call `suyori.api.v1.MediaService/GetMedia`.
-    pub async fn get_media(
-        &self,
-        request: GetMediaRequest,
-    ) -> Result<GetMediaResponse, ConnectError> {
-        let resp = self.media.get_media(request).await?;
-        Ok(resp.into_view().to_owned_message())
-    }
-
-    /// Call `suyori.api.v1.PlaybackService/ResolvePlayback`.
-    pub async fn resolve_playback(
-        &self,
-        request: ResolvePlaybackRequest,
-    ) -> Result<ResolvePlaybackResponse, ConnectError> {
-        let resp = self.playback.resolve_playback(request).await?;
-        Ok(resp.into_view().to_owned_message())
-    }
-}
-
-pub(crate) fn parse_base_uri(raw: &str) -> Result<Uri, BridgeError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let uri: Uri = trimmed
+    url.origin()
+        .ascii_serialization()
         .parse()
-        .map_err(|err| BridgeError::Config(format!("invalid core_api_url `{raw}`: {err}")))?;
-    if uri.scheme().is_none() || uri.authority().is_none() {
-        return Err(BridgeError::Config(
-            "core_api_url must include scheme and host (e.g. http://127.0.0.1:8080)".into(),
-        ));
+        .map_err(|_| BridgeError::Endpoint)
+}
+
+fn trusted_client(ca: &SecretString) -> Result<HttpClient, BridgeError> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    for entry in CertificateDer::pem_slice_iter(ca.expose().as_bytes()) {
+        roots
+            .add(entry.map_err(|_| BridgeError::Trust)?)
+            .map_err(|_| BridgeError::Trust)?;
     }
-    Ok(uri)
+    if roots.is_empty() {
+        return Err(BridgeError::Trust);
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| BridgeError::Trust)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(build_http_client_with_tls(Arc::new(tls)))
+}
+
+fn credentials(headers: &HeaderMap) -> Option<(String, HeaderValue)> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let (scheme, payload) = values.next()?.to_str().ok()?.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") || values.next().is_some() || payload.len() > 8192 {
+        return None;
+    }
+    let raw = STANDARD.decode(payload).ok()?;
+    let (name, secret) = std::str::from_utf8(&raw).ok()?.split_once(':')?;
+    if name != "default" && !valid_id(name) {
+        return None;
+    }
+    if secret.is_empty() || !secret.bytes().all(|c| c.is_ascii_graphic() && c != b',') {
+        return None;
+    }
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {secret}")).ok()?;
+    bearer.set_sensitive(true);
+    Some((name.to_owned(), bearer))
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    Uuid::try_parse(id).is_ok_and(|value| !value.is_nil() && value.hyphenated().to_string() == id)
+}
+
+impl Api {
+    pub(crate) fn connect(settings: WebdavBridgeConfig) -> Result<Self, BridgeError> {
+        let uri = origin(&settings.core_api_url)?;
+        if !(1..=300).contains(&settings.request_timeout.as_secs()) {
+            return Err(BridgeError::Deadline);
+        }
+        let transport = match &settings.core_ca {
+            Some(ca) if uri.scheme_str() == Some("https") => trusted_client(ca)?,
+            Some(_) => return Err(BridgeError::Trust),
+            None => build_http_client(&uri).map_err(|_| BridgeError::Trust)?,
+        };
+        let config = ClientConfig::new(uri)
+            .with_protocol(Protocol::Connect)
+            .with_default_timeout(settings.request_timeout);
+        Ok(Self { transport, config })
+    }
+
+    pub(crate) async fn healthy(&self) -> bool {
+        AuthServiceClient::new(self.transport.clone(), self.config.clone())
+            .list_auth_providers(ListAuthProvidersRequest::default())
+            .await
+            .is_ok()
+    }
+
+    pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Library, DavError> {
+        let (selector, token) = credentials(headers).ok_or(DavError::Login)?;
+        let mut defaults = HeaderMap::new();
+        defaults.insert(AUTHORIZATION, token);
+        let config = self.config.clone().with_default_headers(defaults);
+        let profiles = ProfileServiceClient::new(self.transport.clone(), config.clone())
+            .list_profiles(ListProfilesRequest::default())
+            .await?
+            .into_view()
+            .to_owned_message();
+        let mut matches = profiles.profiles.iter().filter(|p| {
+            if selector == "default" {
+                p.is_default
+            } else {
+                p.profile_id == selector
+            }
+        });
+        let selected = matches.next().ok_or(DavError::Forbidden)?;
+        if matches.next().is_some() || !valid_id(&selected.profile_id) {
+            return Err(DavError::Upstream);
+        }
+        Ok(Library {
+            profile: selected.profile_id.clone(),
+            entries: LibraryServiceClient::new(self.transport.clone(), config.clone()),
+            media: MediaServiceClient::new(self.transport.clone(), config.clone()),
+            playback: PlaybackServiceClient::new(self.transport.clone(), config),
+        })
+    }
+}
+
+pub(crate) struct Library {
+    pub(crate) profile: String,
+    entries: LibraryServiceClient<HttpClient>,
+    media: MediaServiceClient<HttpClient>,
+    playback: PlaybackServiceClient<HttpClient>,
+}
+
+impl Library {
+    pub(crate) async fn page(
+        &self,
+        domain: MediaDomain,
+        token: String,
+    ) -> Result<ListLibraryEntriesResponse, DavError> {
+        let request = ListLibraryEntriesRequest {
+            profile_id: self.profile.clone(),
+            domain: Some(domain.into()),
+            include_media: true,
+            page: MessageField::some(PageRequest {
+                page_size: 100,
+                page_token: token,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Ok(self
+            .entries
+            .list_library_entries(request)
+            .await?
+            .into_view()
+            .to_owned_message())
+    }
+
+    pub(crate) async fn details(
+        &self,
+        id: &str,
+        inventory: bool,
+    ) -> Result<GetMediaResponse, DavError> {
+        let request = GetMediaRequest {
+            profile_id: self.profile.clone(),
+            canonical_media_id: id.into(),
+            file_client: inventory.then(capabilities).into(),
+            ..Default::default()
+        };
+        Ok(self
+            .media
+            .get_media(request)
+            .await?
+            .into_view()
+            .to_owned_message())
+    }
+
+    pub(crate) async fn open(
+        &self,
+        id: &str,
+        episode: Option<String>,
+        option: String,
+    ) -> Result<ResolvePlaybackResponse, DavError> {
+        let request = ResolvePlaybackRequest {
+            profile_id: self.profile.clone(),
+            canonical_media_id: id.into(),
+            canonical_episode_id: episode,
+            preferred_option_id: Some(option),
+            client: MessageField::some(capabilities()),
+            ..Default::default()
+        };
+        Ok(self
+            .playback
+            .resolve_playback(request)
+            .await?
+            .into_view()
+            .to_owned_message())
+    }
+
+    pub(crate) async fn stop(&self, id: &str) -> Result<(), DavError> {
+        self.playback
+            .stop_playback_session(StopPlaybackSessionRequest {
+                profile_id: self.profile.clone(),
+                playback_session_id: id.into(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
 }
