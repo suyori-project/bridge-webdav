@@ -117,9 +117,26 @@ def verify(port):
 
 def exercise(folder):
     generate(folder)
-    peer = runtime(
+    # A rootless namespace and a Docker daemon can see different owners for
+    # the same 0600 bind mount. Keep the key private and run as its owner.
+    owner = runtime(
         "run",
         "--rm",
+        "--network",
+        "none",
+        "--cap-drop=all",
+        "-v",
+        f"{folder}/server.key:/server.key:ro",
+        "docker.io/library/node:22-alpine",
+        "stat",
+        "-c",
+        "%u:%g",
+        "/server.key",
+    )
+    peer = runtime(
+        "run",
+        "--user",
+        owner,
         "-d",
         "--read-only",
         "--cap-drop=all",
@@ -136,6 +153,14 @@ def exercise(folder):
         "/fixture/peer.mjs",
     )
     try:
+        for _ in range(60):
+            if "TLS ready" in runtime("logs", peer).splitlines():
+                break
+            if runtime("inspect", "--format", "{{.State.Running}}", peer) != "true":
+                raise AssertionError("TLS peer exited before startup")
+            time.sleep(0.1)
+        else:
+            raise AssertionError("TLS peer did not become ready")
         port = int(runtime("port", peer, "8081/tcp").splitlines()[0].split(":")[-1])
         for trusted in (False, True):
             args = (

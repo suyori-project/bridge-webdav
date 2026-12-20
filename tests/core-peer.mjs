@@ -37,6 +37,6 @@ server.on("request", (req, res) => {
   res.writeHead(401, { "content-type": "application/json" });
   res.end('{"code":"unauthenticated","message":"access denied"}');
 });
-server.listen(9443, "127.0.0.1");
+server.listen(9443, "127.0.0.1", () => console.log("TLS ready"));
 
 process.on("SIGTERM", () => process.exit(0));
