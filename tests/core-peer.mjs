@@ -39,9 +39,10 @@ function uvar(field, n) {
 }
 
 function canonicalMovie() {
-  const ref = msg(1, str(1, MOVIE), uvar(2, 3)); // MEDIA_DOMAIN_MOVIE = 3
-  const meta = msg(2, uvar(1, 3), msg(2, str(2, "Relay Film")));
-  const entry = msg(3, str(1, PROFILE), ref);
+  const refBody = Buffer.concat([str(1, MOVIE), uvar(2, 3)]); // MEDIA_DOMAIN_MOVIE = 3
+  const ref = msg(1, refBody);
+  const meta = msg(2, uvar(1, 3), msg(5, str(1, "en"), str(2, "Relay Film")));
+  const entry = msg(3, str(1, PROFILE), msg(2, refBody));
   return Buffer.concat([ref, meta, entry]);
 }
 
@@ -51,7 +52,7 @@ function listLibraryResponse() {
     str(1, PROFILE),
     msg(2, str(1, MOVIE), uvar(2, 3)),
   );
-  const media = msg(2, canonicalMovie());
+  const media = msg(3, canonicalMovie());
   return Buffer.concat([entry, media]);
 }
 
@@ -61,7 +62,7 @@ function getMediaResponse() {
     1,
     str(1, "opt-1"),
     str(3, "mp4"),
-    uvar(7, PAYLOAD.length),
+    uvar(4, PAYLOAD.length),
   );
   const inventory = msg(4, file);
   return Buffer.concat([media, inventory]);
@@ -69,7 +70,7 @@ function getMediaResponse() {
 
 function resolvePlaybackResponse() {
   const stream = msg(
-    2,
+    1,
     str(1, "sess-1"),
     uvar(2, 2), // DELIVERY_MODE_DIRECT_STREAM = 2
     str(3, "https://127.0.0.1:9443/media/streams/ticket-sess-1"),
@@ -77,7 +78,7 @@ function resolvePlaybackResponse() {
     uvar(11, PAYLOAD.length),
     uvar(12, 1), // supports_byte_range = true
   );
-  return Buffer.concat([str(1, "opt-1"), stream]);
+  return Buffer.concat([stream, str(10, "opt-1")]);
 }
 
 function stopPlaybackResponse() {
