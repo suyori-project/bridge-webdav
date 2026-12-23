@@ -11,7 +11,6 @@ use std::time::{Duration, UNIX_EPOCH};
 use suyori_contracts::buffa::EnumValue;
 use suyori_contracts::suyori::api::v1::{CanonicalMedia, GetMediaResponse, MediaFile};
 use suyori_contracts::suyori::common::v1::{ClientCapabilities, HdrProfile, MediaDomain};
-use url::Url;
 
 use crate::client::{Library, valid_id};
 use crate::handlers::DavError;
@@ -193,9 +192,11 @@ pub(crate) fn files(reply: &GetMediaResponse) -> Result<Vec<File<'_>>, DavError>
                 })
                 .ok_or(DavError::Upstream)?;
             let ep = &meta.episode_ref;
-            let lead = match ep.season_number {
-                Some(season) => format!("S{season:02}E{:02}", ep.episode_number),
-                None => format!("Episode {:02}", ep.episode_number),
+            let lead = match (ep.season_number, ep.episode_number) {
+                (Some(season), Some(num)) => format!("S{season:02}E{num:02}"),
+                (None, Some(num)) => format!("Episode {num:02}"),
+                (Some(season), None) => format!("S{season:02} - Special"),
+                (None, None) => "Episode".to_owned(),
             };
             let label = meta
                 .titles
@@ -229,30 +230,24 @@ pub(crate) async fn redirect(
         .primary_stream
         .as_option()
         .ok_or(DavError::Upstream)?;
-    let url = &stream.stream_url;
-    // 307 cannot instruct clients to create request headers. Explicitly
-    // negotiate a header-free URL and reject stale or incompatible results.
-    let ok = result.selected_option_id == file.info.option_id
-        && stream.required_headers.is_empty()
+    // 307 cannot instruct clients to attach custom headers, and ADR-0011 forbids
+    // redirecting clients to upstream provider/CDN URLs. Only authorize
+    // header-free DELIVERY_MODE_DIRECT_STREAM URLs on the configured /media/ relay.
+    let matches_file = result.selected_option_id == file.info.option_id
         && file_type(&stream.container) == file_type(&file.info.container)
         && stream.size_bytes == file.info.size_bytes
-        && !stream.session_id.is_empty()
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
-        && !url.contains('\\')
-        && Url::parse(url).is_ok_and(|u| {
-            matches!(u.scheme(), "http" | "https")
-                && u.has_host()
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.fragment().is_none()
-        });
-    let Some(mut location) = HeaderValue::from_str(url).ok().filter(|_| ok) else {
+        && !stream.session_id.is_empty();
+    let authorized = if matches_file {
+        api.relay.authorize_stream(stream).ok()
+    } else {
+        None
+    };
+    let Some(location) = authorized else {
         if !stream.session_id.is_empty() {
             api.stop(&stream.session_id).await?;
         }
         return Err(DavError::Upstream);
     };
-    location.set_sensitive(true);
     let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
     response.headers_mut().insert(LOCATION, location);
     response
@@ -330,7 +325,7 @@ pub(crate) fn capabilities() -> ClientCapabilities {
         max_audio_channels: 8,
         supports_embedded_fonts: true,
         supports_chapters: true,
-        supports_direct_redirect: true,
+        supports_direct_redirect: false,
         supports_custom_headers: false,
         max_bit_depth: 10,
         ..Default::default()

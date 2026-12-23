@@ -1,5 +1,5 @@
 mod fixture;
-use fixture::{MOVIE, OTHER, PROFILE, URL, start};
+use fixture::{MOVIE, OTHER, PROFILE, RELAY_PAYLOAD, start};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, redirect::Policy};
 use std::sync::atomic::Ordering;
 use suyori_bridge_webdav::{WebdavBridgeConfig, build_router};
@@ -260,11 +260,24 @@ async fn all_pages_then_exact_metadata_and_no_playback_on_propfind() {
             .await
             .unwrap();
         assert_eq!(resp.status(), 307);
-        assert_eq!(resp.headers()["location"], URL);
+        assert_eq!(resp.headers()["location"], state.relay_stream_url());
         assert_eq!(resp.headers()["cache-control"], "private, no-store");
         assert!(resp.bytes().await.unwrap().is_empty());
     }
     assert_eq!(state.opens.load(Ordering::Relaxed), 2);
+    // Real HTTP byte-range seeking through the authorized /media/ relay.
+    let ranged = http
+        .get(state.relay_stream_url())
+        .header("Range", "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ranged.status(), 206);
+    assert_eq!(
+        ranged.headers()["content-range"],
+        format!("bytes 0-15/{}", RELAY_PAYLOAD.len())
+    );
+    assert_eq!(ranged.bytes().await.unwrap().as_ref(), &RELAY_PAYLOAD[..16]);
     assert_eq!(
         list(&http, &file.replace(".mp4", ".mkv"))
             .send()
@@ -304,7 +317,16 @@ async fn episode_ids_are_preserved_and_rejected_streams_are_closed() {
     let file = format!("{base}{href}");
     let get = || http.get(&file).basic_auth(PROFILE, Some("test-session"));
     assert_eq!(get().send().await.unwrap().status(), 307);
-    for mode in [1, 2, 5] {
+    // Root-relative /media/streams/... resolves onto the authorized relay origin.
+    state.mode.store(10, Ordering::Relaxed);
+    let rel = get().send().await.unwrap();
+    assert_eq!(rel.status(), 307);
+    assert_eq!(rel.headers()["location"], state.relay_stream_url());
+
+    // Reject headers, file://, size mismatch, deprecated DIRECT_REDIRECT,
+    // upstream CDN URLs, foreign origins, and traversal paths.
+    let rejected_modes = [1, 2, 5, 6, 7, 8, 9];
+    for mode in rejected_modes {
         state.mode.store(mode, Ordering::Relaxed);
         let resp = get().send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -312,5 +334,28 @@ async fn episode_ids_are_preserved_and_rejected_streams_are_closed() {
         assert!(resp.headers().get("x-private").is_none());
         assert!(!resp.text().await.unwrap().contains("unusable"));
     }
-    assert_eq!(state.stops.load(Ordering::Relaxed), 3);
+    assert_eq!(state.stops.load(Ordering::Relaxed), rejected_modes.len());
+    // Stopped session's /media/ ticket is revoked.
+    let revoked = http.get(state.relay_stream_url()).send().await.unwrap();
+    assert_eq!(revoked.status(), StatusCode::GONE);
+}
+
+#[test]
+fn refuses_insecure_media_relay_url() {
+    for bad in [
+        "http://example.org/media",
+        "https://a:b@example.org/media",
+        "https://example.org/media?a=b",
+        "https://example.org/media/../other",
+        "https://example.org/media/%2e%2e",
+        "ftp://example.org/media",
+    ] {
+        assert!(
+            build_router(WebdavBridgeConfig {
+                media_relay_url: Some(bad.into()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
 }

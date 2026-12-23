@@ -1,6 +1,16 @@
 //! Test-only ConnectRPC peer. Production uses only an HTTP(S) transport.
+use axum::{
+    extract::{Path, State},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
+    },
+    response::{IntoResponse, Response as HttpResponse},
+    routing::get,
+};
+use std::collections::HashSet;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use suyori_bridge_webdav::{WebdavBridgeConfig, build_router};
@@ -21,13 +31,25 @@ pub const MOVIE: &str = "01950000-0000-7000-8000-000000000002";
 pub const OTHER: &str = "01950000-0000-7000-8000-000000000003";
 pub const SHOW: &str = "01950000-0000-7000-8000-000000000004";
 pub const EP: &str = "01950000-0000-7000-8000-000000000005";
-pub const URL: &str = "https://media.example.test/video.mp4";
+pub const UPSTREAM_CDN: &str = "https://cdn.example.test/video.mp4";
+pub const RELAY_PAYLOAD: &[u8] = b"0123456789abcdefSUYORI_WEBDAV_RELAY_PAYLOAD";
 
 #[derive(Default)]
 pub struct Peer {
     pub opens: AtomicUsize,
     pub stops: AtomicUsize,
     pub mode: AtomicUsize,
+    pub relay_origin: Mutex<String>,
+    pub revoked: Mutex<HashSet<String>>,
+}
+
+impl Peer {
+    pub fn relay_stream_url(&self) -> String {
+        format!(
+            "{}/media/streams/ticket-play",
+            self.relay_origin.lock().unwrap()
+        )
+    }
 }
 
 pub async fn start() -> (String, Arc<Peer>) {
@@ -39,9 +61,21 @@ pub async fn start() -> (String, Arc<Peer>) {
     let router = PlaybackServiceExt::register(peer.clone(), router);
     let bound = Server::bind("127.0.0.1:0").await.unwrap();
     let core_api_url = format!("http://{}", bound.local_addr().unwrap());
+    *peer.relay_origin.lock().unwrap() = core_api_url.clone();
     tokio::spawn(async move { bound.serve(router).await.unwrap() });
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_origin = format!("http://{}", relay_listener.local_addr().unwrap());
+    *peer.relay_origin.lock().unwrap() = relay_origin.clone();
+    let relay_router = axum::Router::new()
+        .route(
+            "/media/streams/{ticket}",
+            get(relay_stream).head(relay_stream),
+        )
+        .with_state(peer.clone());
+    tokio::spawn(async move { axum::serve(relay_listener, relay_router).await.unwrap() });
     let app = build_router(WebdavBridgeConfig {
         core_api_url,
+        media_relay_url: Some(format!("{relay_origin}/media")),
         ..Default::default()
     })
     .unwrap();
@@ -49,6 +83,64 @@ pub async fn start() -> (String, Arc<Peer>) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, peer)
+}
+
+fn parse_range(raw: &str, total: usize) -> Option<(usize, usize)> {
+    let spec = raw.strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: usize = start_s.parse().ok()?;
+    let end: usize = if end_s.is_empty() {
+        total.checked_sub(1)?
+    } else {
+        end_s.parse::<usize>().ok()?.min(total.checked_sub(1)?)
+    };
+    (start <= end && start < total).then_some((start, end))
+}
+
+async fn relay_stream(
+    State(peer): State<Arc<Peer>>,
+    Path(ticket): Path<String>,
+    headers: HeaderMap,
+) -> HttpResponse {
+    let Some(session_id) = ticket.strip_prefix("ticket-") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if peer.revoked.lock().unwrap().contains(session_id) {
+        return StatusCode::GONE.into_response();
+    }
+    let total = RELAY_PAYLOAD.len();
+    if let Some(range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        let Some((start, end)) = parse_range(range, total) else {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{total}"))],
+            )
+                .into_response();
+        };
+        let slice = RELAY_PAYLOAD[start..=end].to_vec();
+        let mut resp = (StatusCode::PARTIAL_CONTENT, slice).into_response();
+        let h = resp.headers_mut();
+        h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        h.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap(),
+        );
+        h.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&(end - start + 1).to_string()).unwrap(),
+        );
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        return resp;
+    }
+    let mut resp = (StatusCode::OK, RELAY_PAYLOAD.to_vec()).into_response();
+    let h = resp.headers_mut();
+    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&total.to_string()).unwrap(),
+    );
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    resp
 }
 
 macro_rules! unsupported_rpc {
@@ -281,7 +373,7 @@ impl MediaService for Peer {
                     canonical_media_id: SHOW.into(),
                     canonical_episode_id: EP.into(),
                     season_number: Some(1),
-                    episode_number: 2,
+                    episode_number: Some(2),
                     ..Default::default()
                 })
                 .into(),

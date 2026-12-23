@@ -18,15 +18,18 @@ use suyori_plugin_sdk::{SecretString, build_http_client, build_http_client_with_
 use url::{Host, Url};
 use uuid::Uuid;
 
-use crate::{BridgeError, WebdavBridgeConfig, files::capabilities, handlers::DavError};
+use crate::{
+    BridgeError, WebdavBridgeConfig, files::capabilities, handlers::DavError, relay::RelayPolicy,
+};
 
 #[derive(Clone)]
 pub(crate) struct Api {
     transport: HttpClient,
     config: ClientConfig,
+    relay: RelayPolicy,
 }
 
-fn origin(raw: &str) -> Result<Uri, BridgeError> {
+pub(crate) fn origin(raw: &str) -> Result<Uri, BridgeError> {
     let url = Url::parse(raw).map_err(|_| BridgeError::Endpoint)?;
     let local = match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -96,6 +99,8 @@ pub(crate) fn valid_id(id: &str) -> bool {
 impl Api {
     pub(crate) fn connect(settings: WebdavBridgeConfig) -> Result<Self, BridgeError> {
         let uri = origin(&settings.core_api_url)?;
+        let relay =
+            RelayPolicy::from_config(&settings.core_api_url, settings.media_relay_url.as_deref())?;
         if !(1..=300).contains(&settings.request_timeout.as_secs()) {
             return Err(BridgeError::Deadline);
         }
@@ -107,7 +112,11 @@ impl Api {
         let config = ClientConfig::new(uri)
             .with_protocol(Protocol::Connect)
             .with_default_timeout(settings.request_timeout);
-        Ok(Self { transport, config })
+        Ok(Self {
+            transport,
+            config,
+            relay,
+        })
     }
 
     pub(crate) async fn healthy(&self) -> bool {
@@ -140,6 +149,7 @@ impl Api {
         }
         Ok(Library {
             profile: selected.profile_id.clone(),
+            relay: self.relay.clone(),
             entries: LibraryServiceClient::new(self.transport.clone(), config.clone()),
             media: MediaServiceClient::new(self.transport.clone(), config.clone()),
             playback: PlaybackServiceClient::new(self.transport.clone(), config),
@@ -149,6 +159,7 @@ impl Api {
 
 pub(crate) struct Library {
     pub(crate) profile: String,
+    pub(crate) relay: RelayPolicy,
     entries: LibraryServiceClient<HttpClient>,
     media: MediaServiceClient<HttpClient>,
     playback: PlaybackServiceClient<HttpClient>,
