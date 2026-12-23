@@ -8,6 +8,7 @@ mod client;
 mod files;
 mod handlers;
 mod properties;
+mod relay;
 mod xml;
 
 use axum::Router;
@@ -20,6 +21,8 @@ use thiserror::Error;
 pub struct WebdavBridgeConfig {
     /// HTTPS Public API origin. Plain HTTP is limited to numeric loopback.
     pub core_api_url: String,
+    /// Optional authorized `/media/` relay base URL (defaults to `{core_api_url}/media/`).
+    pub media_relay_url: Option<String>,
     /// Optional PEM CA bundle to trust instead of public roots.
     pub core_ca: Option<SecretString>,
     /// Per-RPC deadline.
@@ -30,6 +33,7 @@ impl Default for WebdavBridgeConfig {
     fn default() -> Self {
         Self {
             core_api_url: "http://127.0.0.1:8080".into(),
+            media_relay_url: None,
             core_ca: None,
             request_timeout: Duration::from_secs(15),
         }
@@ -42,6 +46,9 @@ pub enum BridgeError {
     /// Invalid or unsafe upstream endpoint.
     #[error("SUYORI_CORE_API_URL must be an HTTPS origin or numeric loopback HTTP origin")]
     Endpoint,
+    /// Invalid or unsafe authorized `/media/` relay URL.
+    #[error("SUYORI_MEDIA_RELAY_URL must be an HTTPS or numeric loopback HTTP /media/ relay URL")]
+    RelayUrl,
     /// The configured CA file could not be loaded or parsed.
     #[error("invalid HTTPS trust configuration")]
     Trust,
@@ -68,6 +75,13 @@ impl WebdavBridgeConfig {
         let mut cfg = Self::default();
         if let Some(value) = std::env::var_os("SUYORI_CORE_API_URL") {
             cfg.core_api_url = value.into_string().map_err(|_| BridgeError::Endpoint)?;
+        }
+        if let Some(value) = std::env::var_os("SUYORI_MEDIA_RELAY_URL") {
+            let raw = value.into_string().map_err(|_| BridgeError::RelayUrl)?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.media_relay_url = Some(trimmed.to_owned());
+            }
         }
         if let Some(value) = std::env::var_os("SUYORI_CORE_CA_FILE") {
             let uri = value

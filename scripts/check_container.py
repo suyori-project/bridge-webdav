@@ -107,12 +107,73 @@ def verify(port):
     credential = base64.b64encode(
         ("default:" + secrets.token_hex(16)).encode()
     ).decode()
+    auth = {"Authorization": "Basic " + credential}
     code, headers, xml = request(
-        port, "PROPFIND", "/", {"Depth": "1", "Authorization": "Basic " + credential}
+        port, "PROPFIND", "/", {"Depth": "1", **auth}
     )
     assert code == 207 and headers["Cache-Control"] == "private, no-store"
     assert all(f"/{name}/".encode() in xml for name in ("Anime", "Shows", "Movies"))
     assert request(port, "DELETE", "/Movies/")[0] == 405
+    # Verify authorized /media/ relay redirect for a real file path.
+    movie_dir = "/Movies/Relay%20Film%20%5B01950000-0000-7000-8000-000000000002%5D/"
+    code, _, listing = request(port, "PROPFIND", movie_dir, {"Depth": "1", **auth})
+    assert code == 207 and b".mp4" in listing
+    movie_file = (
+        f"{movie_dir}Relay%20Film%20%5B01950000-0000-7000-8000-000000000002%5D.mp4"
+    )
+    code, headers, body = request(port, "GET", movie_file, auth)
+    assert code == 307 and not body
+    location = headers["Location"]
+    assert location == "https://127.0.0.1:9443/media/streams/ticket-sess-1"
+    return location
+
+
+def verify_relay_range_and_revocation(peer, folder, location):
+    check_js = f"""
+import {{ readFileSync }} from "node:fs";
+import {{ request }} from "node:https";
+const ca = readFileSync("/ca.pem");
+function call(method, path, headers = {{}}) {{
+  return new Promise((resolve, reject) => {{
+    const req = request("https://127.0.0.1:9443" + path, {{ method, ca, headers }}, (res) => {{
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({{ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }}));
+    }});
+    req.on("error", reject);
+    req.end();
+  }});
+}}
+const path = new URL({location!r}).pathname;
+const ranged = await call("GET", path, {{ Range: "bytes=0-15" }});
+if (ranged.status !== 206 || ranged.body.toString() !== "0123456789abcdef") {{
+  throw new Error("unexpected range response: " + ranged.status + " " + ranged.body.toString());
+}}
+const stopped = await call("POST", "/suyori.api.v1.PlaybackService/StopPlaybackSession", {{
+  "content-type": "application/proto",
+  "authorization": "Bearer " + "x".repeat(32),
+}});
+if (stopped.status !== 200) throw new Error("stop failed: " + stopped.status);
+const revoked = await call("GET", path);
+if (revoked.status !== 410) throw new Error("expected 410 after revoke, got " + revoked.status);
+"""
+    subprocess.run(
+        [
+            RUNTIME,
+            "run",
+            "--rm",
+            "--network",
+            f"container:{peer}",
+            "-v",
+            f"{folder}/ca.pem:/ca.pem:ro",
+            "docker.io/library/node:22-alpine",
+            "node",
+            "--input-type=module",
+            "-e",
+            check_js,
+        ],
+        check=True,
+    )
 
 
 def exercise(folder):
@@ -196,11 +257,12 @@ def exercise(folder):
                     wait(port, 503)
                     print("Untrusted upstream certificate rejected")
                 else:
-                    verify(port)
+                    location = verify(port)
                     runtime("restart", app)
-                    verify(port)
+                    location = verify(port)
+                    verify_relay_range_and_revocation(peer, folder, location)
                     print(
-                        "Trusted TLS, Basic authentication, PROPFIND and restart passed"
+                        "Trusted TLS, Basic auth, PROPFIND, /media/ redirect, range, revocation and restart passed"
                     )
                 runtime("stop", app)
                 assert runtime("inspect", "--format", "{{.State.ExitCode}}", app) == "0"
